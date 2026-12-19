@@ -13,6 +13,83 @@ jobs:
         with:
           xmake-version: latest
 
+      - name: Patch async localization crash
+        shell: pwsh
+        run: |
+          $f = 'src/App/Extensions/Localization/Extension.cpp'
+          $c = (Get-Content $f -Raw) -replace "`r`n", "`n"
+          function Swap([string]$old, [string]$new) {
+            $old = $old -replace "`r`n", "`n"
+            $new = $new -replace "`r`n", "`n"
+            if (-not $script:c.Contains($old)) { throw "Patch failed, text not found:`n$old" }
+            $script:c = $script:c.Replace($old, $new)
+          }
+
+          Swap @'
+          #include "Extension.hpp"
+          '@ @'
+          #include "Extension.hpp"
+
+          #include <mutex>
+          #include <unordered_map>
+          '@
+
+          Swap @'
+          constexpr auto ExtensionName = "Localization";
+          '@ @'
+          constexpr auto ExtensionName = "Localization";
+          std::mutex s_textCacheMutex;
+          std::unordered_map<std::string, Red::Handle<App::TextResource>> s_textCache;
+          thread_local bool s_asyncTextLoad = false;
+          '@
+
+          Swap @'
+                      OnLoadTexts(entries, token->path);
+          '@ @'
+                      s_asyncTextLoad = true;
+                      OnLoadTexts(entries, token->path);
+                      s_asyncTextLoad = false;
+          '@
+
+          Swap @'
+              Red::Handle<TextResource> resource;
+              Raw::Localization::LoadTexts(resource, aPath.c_str());
+          '@ @'
+              Red::Handle<TextResource> resource;
+              {
+                  std::lock_guard lock(s_textCacheMutex);
+                  if (auto it = s_textCache.find(aPath); it != s_textCache.end())
+                      resource = it->second;
+              }
+
+              if (!resource.instance)
+              {
+                  if (s_asyncTextLoad)
+                  {
+                      LogWarning("[{}] Resource \"{}\" was not preloaded, skipped on async load.", ExtensionName, aPath);
+                      return false;
+                  }
+
+                  Raw::Localization::LoadTexts(resource, aPath.c_str());
+
+                  if (resource.instance)
+                  {
+                      std::lock_guard lock(s_textCacheMutex);
+                      s_textCache[aPath] = resource;
+                  }
+              }
+          '@
+
+          Swap @'
+                  auto& newEntry = newEntries[i];
+          '@ @'
+                  auto newEntry = newEntries[i];
+          '@
+
+          Set-Content $f $c -NoNewline
+          Write-Host "Patch applied:"
+          git diff --stat
+
       - name: Build
         run: |
           xmake f -m release -y
@@ -28,5 +105,5 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: ArchiveXL-1.29.2-dev
+          name: ArchiveXL-1.29.2-fix
           path: out/
